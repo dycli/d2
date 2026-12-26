@@ -1,0 +1,23 @@
+[package]
+name = "d2"
+version = "0.2.0"
+edition = "2024"
+description = "Minimal passthrough session manager and harness switcher for CLI and Tern ACP/TSP"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+
+[profile.release]
+lto = "thin"
+strip = true
