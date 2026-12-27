@@ -462,6 +462,9 @@ async fn cmd_switch(args: &[String]) -> Result<i32, String> {
     let mut sess = session::load(&name)
         .map_err(|e| format!("failed to load '{name}': {e}"))?
         .ok_or_else(|| format_missing_profile(&name))?;
+    if sess.harness != target_harness {
+        sess.model = None;
+    }
     sess.harness = target_harness.clone();
     sess.updated_at = session::now_unix();
     session::save(&sess).map_err(|e| format!("failed to save '{name}': {e}"))?;
@@ -749,7 +752,7 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
                             let _ = stdout.flush();
                             drop(stdout);
 
-                            let (events, ready_editor) = {
+                            let (events, ready_editor, editor_sync) = {
                                 let mut t = tap.lock().unwrap();
                                 let evs = t.feed(&bytes);
                                 let ed = if pending_sends.is_empty() {
@@ -758,8 +761,12 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
                                     t.sendable_editor()
                                         .map(|(sf, id)| (sf.to_owned(), id.to_owned()))
                                 };
-                                (evs, ed)
+                                let sync = t.take_editor_sync();
+                                (evs, ed, sync)
                             };
+                            if let Some(sync) = editor_sync {
+                                stdin_filter.sync_editor(sync);
+                            }
                             let mut dirty = false;
                             for ev in events {
                                 let TapEvent::SessionId { harness: h, id } = ev;
@@ -783,9 +790,9 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
                     match chunk {
                         Some(bytes) => {
                             let filtered = stdin_filter.feed(&bytes);
-                            if let Some((sf, id)) = stdin_filter.observed_editor() {
+                            if let Some((sf, id, units)) = stdin_filter.observed_editor() {
                                 let mut t = tap.lock().unwrap();
-                                t.note_editor(sf, id);
+                                t.note_editor(sf, id, units);
                             }
                             if !filtered.echo.is_empty() {
                                 let mut stdout = std::io::stdout().lock();
@@ -797,7 +804,7 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
                             }
                             if let Some(next) = handle_slash_commands(filtered.commands, &sess, opts.mode) {
                                 transition = Some(next);
-                                let _ = child.terminate_and_wait(Duration::from_secs(2));
+                                terminate_and_drain(&child, &mut pty_rx, &tap, Duration::from_secs(2)).await;
                                 break;
                             }
                         }
@@ -821,7 +828,7 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
                         .await
                     {
                         transition = Some(next);
-                        let _ = child.terminate_and_wait(Duration::from_secs(2));
+                        terminate_and_drain(&child, &mut pty_rx, &tap, Duration::from_secs(2)).await;
                         break;
                     }
                 }
@@ -845,12 +852,16 @@ async fn cmd_open(mut opts: OpenOpts) -> Result<i32, String> {
             return Ok(code);
         };
 
-        close_open_surface(&tap);
+        close_open_surface(&tap, opts.mode);
+        drain_stale_stdin(&mut stdin_rx, Duration::from_millis(60)).await;
 
         match next {
             Transition::SwitchHarness(next_harness) => {
                 let prev = sess.harness.clone();
                 pending_handoff = handoff::build_handoff(&sess, &prev, &next_harness);
+                if prev != next_harness {
+                    sess.model = None;
+                }
                 sess.harness = next_harness;
                 sess.updated_at = session::now_unix();
                 if !ephemeral {
@@ -1071,12 +1082,79 @@ async fn cmd_reload(args: &[String]) -> Result<i32, String> {
     Ok(if any_err { 1 } else { 0 })
 }
 
-fn close_open_surface(tap: &Arc<Mutex<PassiveTap>>) {
-    let open_sf = tap.lock().unwrap().open_surface().map(str::to_owned);
-    if let Some(sf) = open_sf {
-        let close = format!("\x1b_tsp;c;{{\"id\":{}}}\x1b\\", serde_json::json!(sf));
+async fn terminate_and_drain(
+    child: &ChildPty,
+    pty_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    tap: &Arc<Mutex<PassiveTap>>,
+    grace: Duration,
+) {
+    if child.try_wait().is_none() {
+        child.signal_terminate();
+        let deadline = tokio::time::Instant::now() + grace;
+        while child.try_wait().is_none() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                child.signal_kill();
+                break;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(25));
+            match tokio::time::timeout(wait, pty_rx.recv()).await {
+                Ok(Some(bytes)) => {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(&bytes);
+                    let _ = stdout.flush();
+                    drop(stdout);
+                    let mut t = tap.lock().unwrap();
+                    let _ = t.feed(&bytes);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        let _ = child.terminate_and_wait(Duration::from_millis(200));
+    }
+    while let Ok(bytes) = pty_rx.try_recv() {
         let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(close.as_bytes());
+        let _ = stdout.write_all(&bytes);
+        let _ = stdout.flush();
+        drop(stdout);
+        let mut t = tap.lock().unwrap();
+        let _ = t.feed(&bytes);
+    }
+}
+
+async fn drain_stale_stdin(stdin_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>, dur: Duration) {
+    tokio::time::sleep(dur).await;
+    while stdin_rx.try_recv().is_ok() {}
+}
+
+fn close_open_surface(tap: &Arc<Mutex<PassiveTap>>, mode: Mode) {
+    let open_sf = tap.lock().unwrap().open_surface().map(str::to_owned);
+    let mut seq = Vec::new();
+    if mode == Mode::Tern {
+        // Terminate any partial APC/OSC if the child was killed mid-escape,
+        // then close any still-open TSP surface with the real `x` verb and
+        // reset bracketed paste / kitty keyboard / alternate screen so the
+        // next harness always starts on a clean main screen.
+        seq.extend_from_slice(b"\x1b\\");
+        if let Some(sf) = open_sf {
+            let close = format!(
+                "\x1b_tsp;x;{{\"id\":{},\"keep\":false}}\x1b\\",
+                serde_json::json!(sf)
+            );
+            seq.extend_from_slice(close.as_bytes());
+        }
+        seq.extend_from_slice(b"\x1b[?2004l\x1b[<u\x1b[?1049l");
+    } else if let Some(sf) = open_sf {
+        let close = format!(
+            "\x1b_tsp;x;{{\"id\":{},\"keep\":false}}\x1b\\",
+            serde_json::json!(sf)
+        );
+        seq.extend_from_slice(close.as_bytes());
+    }
+    if !seq.is_empty() {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(&seq);
         let _ = stdout.flush();
     }
 }

@@ -163,10 +163,16 @@ impl StdinFilter {
         }
     }
 
-    pub fn observed_editor(&self) -> Option<(&str, &str)> {
+    pub fn observed_editor(&self) -> Option<(&str, &str, &[u16])> {
         match self {
             Self::Tern(f) => f.observed_editor(),
             Self::Cli(_) => None,
+        }
+    }
+
+    pub fn sync_editor(&mut self, sync: harness::EditorSync) {
+        if let Self::Tern(f) = self {
+            f.sync_editor(sync);
         }
     }
 
@@ -229,6 +235,9 @@ const ENTER_SEQS: &[&[u8]] = &[
     b"\x1b[13u",
     b"\x1b[13;1u",
     b"\x1b[13;1:1u",
+    b"\x1b[13;;13u",
+    b"\x1b[13;1;13u",
+    b"\x1b[13;1:1;13u",
     b"\x1b[27;1;13~",
 ];
 
@@ -239,10 +248,25 @@ impl TernStdinFilter {
         self.shadow = None;
     }
 
-    pub fn observed_editor(&self) -> Option<(&str, &str)> {
+    pub fn observed_editor(&self) -> Option<(&str, &str, &[u16])> {
         let shadow = self.shadow.as_ref()?;
         let sf = shadow.sf.as_deref()?;
-        Some((sf, shadow.id.as_str()))
+        Some((sf, shadow.id.as_str(), &shadow.units))
+    }
+
+    pub fn sync_editor(&mut self, sync: harness::EditorSync) {
+        match sync {
+            harness::EditorSync::Update { sf, id, units } => {
+                self.shadow = Some(EditorShadow {
+                    sf: Some(sf),
+                    id,
+                    units,
+                });
+            }
+            harness::EditorSync::Clear => {
+                self.shadow = None;
+            }
+        }
     }
 
     fn pending_d2_command(&self) -> Option<SlashCmd> {
@@ -758,5 +782,22 @@ mod tests {
         let o2 = f.feed(b"/d2 save main\r");
         assert!(o2.forward.is_empty());
         assert_eq!(o2.commands, vec![SlashCmd::SaveSession("main".into())]);
+    }
+
+    #[test]
+    fn tern_filter_intercepts_synced_editor_text_on_enter() {
+        let mut f = TernStdinFilter::default();
+        f.sync_editor(harness::EditorSync::Update {
+            sf: "s1".to_owned(),
+            id: "ed".to_owned(),
+            units: "/d2 agy".encode_utf16().collect(),
+        });
+        let out = f.feed(b"\r");
+        assert_eq!(out.commands, vec![SlashCmd::SwitchHarness("agy".into())]);
+        assert!(!out.forward.contains(&b'\r'));
+        assert!(
+            String::from_utf8_lossy(&out.forward)
+                .contains("\"from\":0,\"id\":\"ed\",\"len\":7,\"sf\":\"s1\",\"text\":\"\",\"to\":7")
+        );
     }
 }

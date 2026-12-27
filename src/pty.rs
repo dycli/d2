@@ -177,13 +177,23 @@ impl ChildPty {
         }
     }
 
+    pub fn signal_terminate(&self) {
+        unsafe {
+            libc::kill(-self.pid, libc::SIGTERM);
+        }
+    }
+
+    pub fn signal_kill(&self) {
+        unsafe {
+            libc::kill(-self.pid, libc::SIGKILL);
+        }
+    }
+
     pub fn terminate_and_wait(&self, grace: Duration) -> i32 {
         if let Some(code) = self.try_wait() {
             return code;
         }
-        unsafe {
-            libc::kill(-self.pid, libc::SIGTERM);
-        }
+        self.signal_terminate();
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(code) = self.try_wait() {
@@ -191,9 +201,7 @@ impl ChildPty {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        unsafe {
-            libc::kill(-self.pid, libc::SIGKILL);
-        }
+        self.signal_kill();
         let mut status: libc::c_int = 0;
         let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
         if rc == self.pid {
